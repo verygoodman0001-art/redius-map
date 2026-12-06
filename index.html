@@ -33,6 +33,16 @@
   .circle-item button { padding:6px 9px; font-size:12px; }
   .hint { color:var(--muted); font-size:11px; line-height:1.45; margin-top:9px; }
   @media (min-width:760px) { body { max-width:900px; margin:auto; height:100dvh; border-left:1px solid var(--line); border-right:1px solid var(--line); } .panel { max-height:38vh; } }
+  .extra-label-layer { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
+  .extra-map-label { position:absolute; transform:translate(-50%,-50%); white-space:nowrap;
+    max-width:180px; overflow:hidden; text-overflow:ellipsis; padding:2px 5px;
+    border-radius:5px; background:rgba(255,255,255,.88); color:#26364b;
+    border:1px solid rgba(73,93,120,.22); box-shadow:0 1px 2px rgba(0,0,0,.12);
+    font-size:11px; line-height:1.35; font-weight:650; }
+  .extra-map-label.place-city { font-size:13px; font-weight:800; color:#173d70; border-color:rgba(23,105,224,.4); }
+  .extra-map-label.place-village { color:#285b3a; }
+  .extra-map-label.road-label { font-size:10px; font-weight:550; color:#76502d; background:rgba(255,250,239,.88); }\n  .osm-attribution { position:absolute; right:4px; bottom:3px; padding:2px 4px; border-radius:3px; background:rgba(255,255,255,.88); color:#4b5563; font-size:9px; }
+  .extra-map-label.admin-label { font-size:12px; font-weight:800; color:#4d3b77; background:rgba(250,247,255,.9); }
 </style>
 </head>
 <body>
@@ -49,6 +59,10 @@
   <div class="row">
     <button id="gpsBtn">현재 내 위치</button>
     <button id="pickBtn" class="primary">지도에서 중심점 선택</button>
+  </div>
+  <div class="row" style="margin-top:2px">
+    <button id="extraLabelsBtn" class="primary" type="button">상세 지명 표시 켜짐</button>
+    <span id="extraLabelsStatus" class="hint" style="margin:0;flex:1">마을·행정구역·도로 이름을 추가로 불러옵니다.</span>
   </div>
   <div class="centerline">
     <span>반경 중심점: <b id="centerLabel">아직 선택 안 됨</b></span>
@@ -129,6 +143,187 @@ function renderCircles(){
     row.append(sw,label,del); list.append(row);
   });
 }
+
+// 보조 지명 레이어: OpenStreetMap 공개 데이터에서 마을·행정구역·도로명을 가져와
+// 네이버 지도 위에 표시합니다. 화면에서 겹치는 라벨은 우선순위에 따라 자동 생략합니다.
+let extraLabelsEnabled = true;
+let extraLabelItems = [];
+let extraLabelOverlay = null;
+let extraFetchController = null;
+let extraLastFetchAt = 0;
+let extraFetchTimer = null;
+let extraLastBoxKey = "";
+const OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter";
+
+function setExtraLabelStatus(message) {
+  const el = $("extraLabelsStatus");
+  if (el) el.textContent = message;
+}
+function labelPriority(tags) {
+  const place = tags.place || "";
+  const placeScores = {city:110, town:100, municipality:95, borough:90, village:85,
+    suburb:75, hamlet:72, quarter:66, neighbourhood:62, locality:55};
+  if (place && placeScores[place]) return {score:placeScores[place], cls:place==="city"||place==="town"?"place-city":"place-village", kind:"place"};
+  if (tags.boundary === "administrative" && tags.name) {
+    const level = Number(tags.admin_level || 10);
+    return {score: level <= 6 ? 98 : level === 7 ? 90 : level === 8 ? 82 : level === 9 ? 70 : 60, cls:"admin-label", kind:"admin"};
+  }
+  if (tags.highway && tags.name) {
+    const roadScores = {motorway:68,trunk:65,primary:62,secondary:57,tertiary:51,unclassified:43,residential:38,living_street:34};
+    return {score:roadScores[tags.highway] || 30, cls:"road-label", kind:"road"};
+  }
+  return null;
+}
+function getFeaturePoint(el) {
+  if (Number.isFinite(el.lat) && Number.isFinite(el.lon)) return {lat:el.lat, lon:el.lon};
+  if (el.center && Number.isFinite(el.center.lat) && Number.isFinite(el.center.lon)) return {lat:el.center.lat, lon:el.center.lon};
+  return null;
+}
+function scheduleExtraLabelFetch() {
+  if (!extraLabelsEnabled || !map) return;
+  clearTimeout(extraFetchTimer);
+  extraFetchTimer = setTimeout(fetchExtraLabelsForView, 900);
+}
+async function fetchExtraLabelsForView() {
+  if (!extraLabelsEnabled || !map) return;
+  const bounds = map.getBounds();
+  if (!bounds) return;
+  const sw = bounds.getSW(), ne = bounds.getNE();
+  const south = Math.max(-85, sw.lat()), west = sw.lng();
+  const north = Math.min(85, ne.lat()), east = ne.lng();
+  const boxKey = [south,west,north,east].map(v=>v.toFixed(2)).join(",");
+  if (boxKey === extraLastBoxKey && extraLabelItems.length) return;
+  const now = Date.now();
+  if (now - extraLastFetchAt < 10000) {
+    setExtraLabelStatus("지도 이동 후 잠시 기다리면 지명이 갱신됩니다.");
+    clearTimeout(extraFetchTimer);
+    extraFetchTimer = setTimeout(fetchExtraLabelsForView, 10000 - (now-extraLastFetchAt) + 200);
+    return;
+  }
+  extraLastFetchAt = now;
+  extraLastBoxKey = boxKey;
+  if (extraFetchController) extraFetchController.abort();
+  extraFetchController = new AbortController();
+
+  const zoom = map.getZoom();
+  const roadQuery = zoom >= 9;
+  const bbox = `(${south},${west},${north},${east})`;
+  const placeFilter = `["place"~"^(city|town|municipality|borough|village|suburb|hamlet|quarter|neighbourhood|locality)$"]`;
+  const adminFilter = `["boundary"="administrative"]["admin_level"~"^(6|7|8|9|10)$"]`;
+  const roadFilter = `["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)$"]["name"]`;
+  let query = `[out:json][timeout:25];(
+    node${placeFilter}${bbox}; way${placeFilter}${bbox}; relation${placeFilter}${bbox};
+    node${adminFilter}${bbox}; way${adminFilter}${bbox}; relation${adminFilter}${bbox};
+    ${roadQuery ? `way${roadFilter}${bbox};` : ""}
+  );out center tags;`;
+
+  setExtraLabelStatus("주변 마을·행정구역·도로 이름을 찾고 있습니다…");
+  try {
+    const response = await fetch(OVERPASS_ENDPOINT, {
+      method:"POST",
+      headers:{"Content-Type":"application/x-www-form-urlencoded;charset=UTF-8"},
+      body:"data="+encodeURIComponent(query),
+      signal:extraFetchController.signal
+    });
+    if (!response.ok) throw new Error("지도 정보 서버 응답 오류");
+    const data = await response.json();
+    const items = [];
+    const seen = new Set();
+    (data.elements || []).forEach(el => {
+      const tags = el.tags || {};
+      const name = tags["name:ko"] || tags.name || tags["name:en"];
+      if (!name) return;
+      const point = getFeaturePoint(el);
+      if (!point) return;
+      const meta = labelPriority(tags);
+      if (!meta) return;
+      if (meta.kind === "road" && zoom < 9) return;
+      const key = `${meta.kind}|${name}|${point.lat.toFixed(3)}|${point.lon.toFixed(3)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push({name,lat:point.lat,lon:point.lon,score:meta.score,cls:meta.cls,kind:meta.kind});
+    });
+    extraLabelItems = items.sort((a,b)=>b.score-a.score);
+    if (extraLabelOverlay) extraLabelOverlay.draw();
+    setExtraLabelStatus(`추가 지명 ${items.length.toLocaleString("ko-KR")}개 확인 · 겹치는 글자는 자동 정리`);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    setExtraLabelStatus("추가 지명을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.");
+  }
+}
+
+function createExtraLabelOverlay() {
+  const overlay = new naver.maps.OverlayView();
+  overlay.onAdd = function() {
+    this._layer = document.createElement("div");
+    this._layer.className = "extra-label-layer";
+    this.getPanes().overlayLayer.appendChild(this._layer);
+  };
+  overlay.draw = function() {
+    if (!this.getMap() || !this._layer || !extraLabelsEnabled) {
+      if (this._layer) this._layer.innerHTML = "";
+      return;
+    }
+    const projection = this.getProjection();
+    const width = $("map").clientWidth, height = $("map").clientHeight;
+    const occupied = [];
+    const fragment = document.createDocumentFragment();
+    const zoom = map.getZoom();
+    const maxLabels = zoom >= 12 ? 420 : zoom >= 10 ? 260 : 130;
+    let placed = 0;
+    for (const item of extraLabelItems) {
+      if (placed >= maxLabels) break;
+      if (zoom < 9 && item.kind === "road") continue;
+      if (zoom < 10 && item.kind === "admin" && item.score < 80) continue;
+      const pixel = projection.fromCoordToOffset(new naver.maps.LatLng(item.lat,item.lon));
+      const x = pixel.x, y = pixel.y;
+      if (x < 10 || y < 10 || x > width-10 || y > height-10) continue;
+      const estimatedWidth = Math.min(184, Math.max(36, item.name.length * (item.kind==="road"?8:9) + 14));
+      const estimatedHeight = item.kind==="place" && item.score>=100 ? 24 : 21;
+      const rect = {l:x-estimatedWidth/2-5,r:x+estimatedWidth/2+5,t:y-estimatedHeight/2-4,b:y+estimatedHeight/2+4};
+      let overlaps = false;
+      for (const other of occupied) {
+        if (!(rect.r < other.l || rect.l > other.r || rect.b < other.t || rect.t > other.b)) { overlaps=true; break; }
+      }
+      if (overlaps) continue;
+      occupied.push(rect);
+      const el = document.createElement("div");
+      el.className = "extra-map-label " + item.cls;
+      el.textContent = item.name;
+      el.style.left = x + "px";
+      el.style.top = y + "px";
+      fragment.appendChild(el);
+      placed++;
+    }
+    const attribution = document.createElement("div");
+    attribution.className = "osm-attribution";
+    attribution.textContent = "지명 자료 © OpenStreetMap contributors";
+    fragment.appendChild(attribution);
+    this._layer.replaceChildren(fragment);
+  };
+  overlay.onRemove = function() {
+    if (this._layer) this._layer.remove();
+    this._layer = null;
+  };
+  overlay.setMap(map);
+  return overlay;
+}
+function toggleExtraLabels() {
+  extraLabelsEnabled = !extraLabelsEnabled;
+  const btn = $("extraLabelsBtn");
+  btn.textContent = extraLabelsEnabled ? "상세 지명 표시 켜짐" : "상세 지명 표시 꺼짐";
+  btn.classList.toggle("primary", extraLabelsEnabled);
+  if (extraLabelsEnabled) {
+    if (extraLabelOverlay) extraLabelOverlay.draw();
+    scheduleExtraLabelFetch();
+    setExtraLabelStatus("추가 지명 표시를 켰습니다.");
+  } else {
+    if (extraLabelOverlay) extraLabelOverlay.draw();
+    setExtraLabelStatus("네이버 기본 지도만 표시합니다.");
+  }
+}
+
+
 function initMap(){
   map = new naver.maps.Map("map", {
     center: new naver.maps.LatLng(37.5665,126.9780),
@@ -144,7 +339,15 @@ function initMap(){
     pickMode = false; $("pickBtn").textContent = "지도에서 중심점 선택";
     setCenter(e.coord, "지도에서 선택한 위치");
   });
-  status("상세 기본 지도 준비 완료. GPS, 주소 검색 또는 지도 터치로 중심점을 선택하세요.");
+  extraLabelOverlay = createExtraLabelOverlay();
+  naver.maps.Event.addListener(map, "idle", scheduleExtraLabelFetch);
+  naver.maps.Event.addListener(map, "zoom_changed", () => {
+    if (extraLabelOverlay) extraLabelOverlay.draw();
+    scheduleExtraLabelFetch();
+  });
+  $("extraLabelsBtn").onclick = toggleExtraLabels;
+  scheduleExtraLabelFetch();
+  status("기본 지도와 상세 지명 보조 레이어가 준비되었습니다.");
 }
 window.navermap_authFailure = function(){ status("네이버 지도 인증에 실패했습니다. Client ID와 등록된 Web 서비스 URL을 확인해 주세요."); };
 $("pickBtn").onclick = () => {
